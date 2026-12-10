@@ -34,6 +34,10 @@
   --header-h: 84px;
   --radius: 4px;
   --transition: 280ms cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* Aire extra entre escena y escena: da tiempo a que el aro crezca y la
+     cámara lo atraviese, sin mover el contenido de su sitio. */
+  --scene-gap: 65vh;
 }
 
 *,
@@ -168,6 +172,14 @@ strong {
   z-index: 0;
   display: block;
   pointer-events: none;
+  transition: opacity 0.32s ease;
+}
+
+/* Al navegar por anclas el fondo se funde y aparece en su nuevo estado,
+   sin recorrer todos los aros intermedios. */
+.is-navigating .scene-canvas {
+  opacity: 0;
+  transition-duration: 0.16s;
 }
 
 .canvas-vignette {
@@ -480,11 +492,19 @@ main {
   align-items: center;
   padding: calc(var(--header-h) + 40px) 0 80px;
   position: relative;
+  /* El hueco queda después del contenido: al llegar al inicio de la
+     siguiente escena su contenido vuelve a quedar centrado. */
+  margin-bottom: var(--scene-gap);
 }
 
 .scene-inner {
   width: min(100% - (var(--pad-x) * 2), var(--max-w));
   margin-inline: auto;
+
+  padding: 50px;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-radius: 8px;
 }
 
 .scene-inner--split {
@@ -495,6 +515,9 @@ main {
 }
 
 .scene-inner--hero {
+  width: min(100% - (var(--pad-x) * 2), var(--max-w));
+  margin-inline: auto;
+
   min-height: calc(100vh - var(--header-h) - 120px);
   display: flex;
   flex-direction: column;
@@ -606,6 +629,10 @@ main {
 /* ============================================
    HERO
    ============================================ */
+.scene:last-of-type {
+  margin-bottom: 0;
+}
+
 .scene--hero {
   min-height: 100vh;
   padding-bottom: 48px;
@@ -1378,6 +1405,21 @@ a.contact-card:hover {
   transform: translateY(0);
 }
 
+/* Con la escena 3D activa, cada escena entra como bloque con un fundido
+   ease-in ligado al paso del aro, en lugar de elemento a elemento. */
+.has-scroll-reveal .scene:not(.scene--hero) .reveal {
+  transition: none;
+}
+
+.has-scroll-reveal .scene:not(.scene--hero) .scene-inner {
+  opacity: var(--scene-content-opacity, 0);
+  pointer-events: none;
+}
+
+.has-scroll-reveal .scene.is-content-visible:not(.scene--hero) .scene-inner {
+  pointer-events: auto;
+}
+
 /* Stagger delays for hero */
 .hero-content .reveal:nth-child(1) {
   transition-delay: 0.1s;
@@ -1436,6 +1478,7 @@ a.contact-card:hover {
 @media (max-width: 980px) {
   :root {
     --pad-x: 28px;
+    --scene-gap: 45svh;
   }
 
   /* HUD oculto en tablet/móvil */
@@ -1533,6 +1576,16 @@ a.contact-card:hover {
 }
 
 @media (max-width: 768px) {
+  /* En móvil el contenido manda: sin esfera 3D ni desenfoques de fondo. */
+  .scene-canvas {
+    display: none;
+  }
+
+  .scene-inner {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
   /* En móvil priorizamos legibilidad del contenido */
   .hero-content,
   .scene-left,

@@ -9,6 +9,7 @@
   "src/main.js": function (module, exports, __require) {
     // --- src/main.js ---
     const { select, selectAll } = __require("src/shared/dom.js");
+    const { readScrollProgress } = __require("src/shared/scroll-metrics.js");
     const { initBackgroundScene } = __require("src/features/background-scene/background-scene.js");
     const { createAnimatedScene } = __require("src/features/background-scene/infrastructure/animated-scene.js");
     const { createStaticScene } = __require("src/features/background-scene/infrastructure/static-scene.js");
@@ -38,11 +39,16 @@
       nav: elements.siteNav
     });
 
+    let backgroundScene = null;
+
     initHeaderScroll(elements.header);
 
     initAnchorNavigation({
       header: elements.header,
-      onBeforeScroll: mobileMenu.close
+      onBeforeScroll: mobileMenu.close,
+      onAfterScroll: () => {
+        backgroundScene?.snapToScrollProgress?.(readScrollProgress());
+      }
     });
 
     createScrollIndicator({
@@ -53,8 +59,10 @@
       sectionIndex: elements.hudIndex
     });
 
-    initRevealOnScroll();
-    initBackgroundSceneSafely(elements.canvas);
+    backgroundScene = initBackgroundSceneSafely(elements.canvas);
+    initRevealOnScroll({
+      scrollDriven: Boolean(backgroundScene?.snapToScrollProgress)
+    });
 
     initContactMap({
       canvas: elements.contactMap,
@@ -63,15 +71,17 @@
 
     function initBackgroundSceneSafely(canvas) {
       try {
-        initBackgroundScene({
+        return initBackgroundScene({
           THREE: globalThis.THREE,
           canvas,
           createAnimatedScene,
-          createStaticScene
+          createStaticScene,
+          scenes: elements.scenes
         });
       } catch (error) {
         console.warn('No se pudo inicializar la escena 3D:', error);
         if (canvas) canvas.style.display = 'none';
+        return null;
       }
     }
 
@@ -87,81 +97,6 @@
       Array.from(context.querySelectorAll(selector));
     exports["select"] = select;
     exports["selectAll"] = selectAll;
-  },
-  "src/features/background-scene/background-scene.js": function (module, exports, __require) {
-    // --- src/features/background-scene/background-scene.js ---
-    const { prefersReducedMotion } = __require("src/shared/reduced-motion.js");
-    const { readScrollProgress } = __require("src/shared/scroll-metrics.js");
-
-    /**
-     * Caso de uso de la escena de fondo.
-     * Recibe las factorías de infraestructura ya construidas para no depender
-     * directamente de Three.js (inversión de dependencias).
-     */
-    function initBackgroundScene({
-      THREE,
-      canvas,
-      createAnimatedScene,
-      createStaticScene
-    }) {
-      if (!canvas || !THREE) return null;
-
-      const reducedMotion = prefersReducedMotion();
-      const scene = reducedMotion
-        ? createStaticScene({ THREE, canvas })
-        : createAnimatedScene({ THREE, canvas });
-
-      if (!scene) return null;
-
-      if (reducedMotion) {
-        window.addEventListener('resize', scene.resize);
-        return scene;
-      }
-
-      scene.initializeScrollProgress(readScrollProgress());
-
-      window.addEventListener(
-        'scroll',
-        () => scene.setScrollProgress(readScrollProgress()),
-        { passive: true }
-      );
-
-      window.addEventListener(
-        'pointermove',
-        (event) => scene.setPointerPosition(event.clientX, event.clientY),
-        { passive: true }
-      );
-
-      window.addEventListener('resize', scene.resize);
-
-      document.addEventListener('visibilitychange', () => {
-        if (document.hidden) scene.stop();
-        else scene.start();
-      });
-
-      scene.renderInitialFrame();
-      scene.start();
-
-      return scene;
-    }
-    exports["initBackgroundScene"] = initBackgroundScene;
-  },
-  "src/shared/reduced-motion.js": function (module, exports, __require) {
-    // --- src/shared/reduced-motion.js ---
-    const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
-
-    let mediaQueryList = null;
-
-    function getReducedMotionQuery() {
-      mediaQueryList ??= window.matchMedia(REDUCED_MOTION_QUERY);
-      return mediaQueryList;
-    }
-
-    function prefersReducedMotion() {
-      return getReducedMotionQuery().matches;
-    }
-    exports["getReducedMotionQuery"] = getReducedMotionQuery;
-    exports["prefersReducedMotion"] = prefersReducedMotion;
   },
   "src/shared/scroll-metrics.js": function (module, exports, __require) {
     // --- src/shared/scroll-metrics.js ---
@@ -208,9 +143,112 @@
     exports["lerp"] = lerp;
     exports["smoothstep"] = smoothstep;
   },
+  "src/features/background-scene/background-scene.js": function (module, exports, __require) {
+    // --- src/features/background-scene/background-scene.js ---
+    const { prefersReducedMotion } = __require("src/shared/reduced-motion.js");
+    const { readScrollProgress } = __require("src/shared/scroll-metrics.js");
+
+    const MOBILE_QUERY = '(max-width: 768px)';
+
+    /**
+     * Caso de uso de la escena de fondo.
+     * Recibe las factorías de infraestructura ya construidas para no depender
+     * directamente de Three.js (inversión de dependencias).
+     */
+    function initBackgroundScene({
+      THREE,
+      canvas,
+      createAnimatedScene,
+      createStaticScene,
+      scenes = []
+    }) {
+      if (!canvas || !THREE) return null;
+
+      // En móvil no se dibuja la esfera: el contenido manda y se evita gastar
+      // GPU. El canvas también se oculta desde CSS.
+      if (window.matchMedia(MOBILE_QUERY).matches) {
+        canvas.style.display = 'none';
+        return null;
+      }
+
+      const safeSceneCount = Math.max(2, scenes.length || 2);
+      const reducedMotion = prefersReducedMotion();
+      const scene = reducedMotion
+        ? createStaticScene({ THREE, canvas, sceneCount: safeSceneCount })
+        : createAnimatedScene({
+            THREE,
+            canvas,
+            sceneCount: safeSceneCount,
+            scenes
+          });
+
+      if (!scene) return null;
+
+      if (reducedMotion) {
+        window.addEventListener('resize', scene.resize);
+        return scene;
+      }
+
+      const refreshLayout = () => scene.refreshLayout?.();
+
+      // Las fuentes y las imágenes pueden cambiar la altura del documento tras
+      // el primer render; recalculamos los centros de los aros.
+      window.addEventListener('load', refreshLayout, { once: true });
+      document.fonts?.ready?.then(refreshLayout);
+
+      scene.initializeScrollProgress(readScrollProgress());
+
+      window.addEventListener(
+        'scroll',
+        () => scene.setScrollProgress(readScrollProgress()),
+        { passive: true }
+      );
+
+      window.addEventListener(
+        'pointermove',
+        (event) => scene.setPointerPosition(event.clientX, event.clientY),
+        { passive: true }
+      );
+
+      window.addEventListener('resize', scene.resize);
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) scene.stop();
+        else scene.start();
+      });
+
+      scene.renderInitialFrame();
+      scene.start();
+
+      return scene;
+    }
+    exports["initBackgroundScene"] = initBackgroundScene;
+  },
+  "src/shared/reduced-motion.js": function (module, exports, __require) {
+    // --- src/shared/reduced-motion.js ---
+    const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
+
+    let mediaQueryList = null;
+
+    function getReducedMotionQuery() {
+      mediaQueryList ??= window.matchMedia(REDUCED_MOTION_QUERY);
+      return mediaQueryList;
+    }
+
+    function prefersReducedMotion() {
+      return getReducedMotionQuery().matches;
+    }
+    exports["getReducedMotionQuery"] = getReducedMotionQuery;
+    exports["prefersReducedMotion"] = prefersReducedMotion;
+  },
   "src/features/background-scene/infrastructure/animated-scene.js": function (module, exports, __require) {
     // --- src/features/background-scene/infrastructure/animated-scene.js ---
-    const { lerp } = __require("src/shared/math.js");
+    const { clamp, lerp } = __require("src/shared/math.js");
+    const { resolveArmillaryPosition } = __require("src/features/background-scene/domain/armillary-keyframes.js");
+    const { resolveArmillaryTimeline,
+      resolveRingWindows } = __require("src/features/background-scene/domain/armillary-timeline.js");
+    const { createArmillarySphere,
+      updateArmillarySphere } = __require("src/features/background-scene/infrastructure/armillary-sphere.js");
     const { animateSpaceDust,
       createSpaceDust,
       createStarfield,
@@ -221,15 +259,29 @@
     const CAMERA_FOV = 55;
     const CAMERA_NEAR = 0.1;
     const CAMERA_FAR = 160;
-    const CAMERA_START = { x: 0, y: 0.4, z: 18 };
+
+    // La cámara avanza en cada escena para atravesar el aro activo y lo deja atrás.
+    // La distancia de reposo también disminuye con el scroll: cada vez está más
+    // cerca de la bola, que va perdiendo capas hasta quedarse solo con el núcleo.
+    const CAMERA_BASE_Z = 15.5;
+    const CAMERA_END_Z = 12.6;
+    const CAMERA_PASS_Z = 8;
 
     const MOBILE_SCENE_BREAKPOINT = 768;
     const MAX_PIXEL_RATIO = 2;
 
-    const SCROLL_SMOOTHING = 0.06;
+    const TAN_HALF_FOV = Math.tan((CAMERA_FOV * Math.PI) / 360);
+
+    // Suavizado del avance de la esfera. Debe ser lo bastante alto para que la
+    // esfera no acumule retraso respecto al scroll: con valores muy bajos, tras
+    // varios giros de rueda el aro llega cientos de píxeles por detrás y el
+    // contenido de las escenas siguientes se funde antes de que pase. Con 0.3 el
+    // salto de cada giro se reparte en unos pocos fotogramas y el aro sigue al
+    // contenido sin dejar de moverse con fluidez.
+    const SCROLL_SMOOTHING = 0.3;
     const POINTER_SMOOTHING = 0.04;
 
-    function createAnimatedScene({ THREE, canvas }) {
+    function createAnimatedScene({ THREE, canvas, sceneCount = 6, scenes = [] }) {
       const renderer = new THREE.WebGLRenderer({
         canvas,
         antialias: true,
@@ -250,10 +302,13 @@
         CAMERA_NEAR,
         CAMERA_FAR
       );
-      camera.position.set(CAMERA_START.x, CAMERA_START.y, CAMERA_START.z);
+      camera.position.set(0, 0.4, CAMERA_BASE_Z);
 
       const world = new THREE.Group();
       scene.add(world);
+
+      const lookTarget = new THREE.Vector3(0, 0, 0);
+      const startTime = performance.now();
 
       const ambient = new THREE.AmbientLight(0xcad6e2, 0.3);
       scene.add(ambient);
@@ -270,6 +325,14 @@
       const dust = createSpaceDust(THREE, { isMobile });
       world.add(dust);
 
+      const ringCount = Math.max(1, sceneCount - 1);
+      const armillary = createArmillarySphere(THREE, { isMobile, ringCount });
+      scene.add(armillary.group);
+
+      // Ventana de scroll de cada aro: se abre y se cierra dentro del hueco entre
+      // dos escenas, que es donde la cámara lo atraviesa.
+      let ringWindows = readRingWindows();
+
       const state = {
         scroll: 0,
         targetScroll: 0,
@@ -284,6 +347,36 @@
       let rafId = null;
       let running = false;
 
+      function readRingWindows() {
+        if (scenes.length < 2) {
+          const step = 1 / ringCount;
+          return Array.from({ length: ringCount }, (_, index) => ({
+            center: (index + 0.5) * step,
+            halfWidth: step * 0.45
+          }));
+        }
+
+        const sectionTops = [];
+        const sectionHeights = [];
+
+        scenes.forEach((element) => {
+          const rect = element.getBoundingClientRect();
+          sectionTops.push(rect.top + window.scrollY);
+          sectionHeights.push(rect.height);
+        });
+
+        return resolveRingWindows({
+          sectionTops,
+          sectionHeights,
+          scrollHeight: document.documentElement.scrollHeight,
+          viewportHeight: window.innerHeight
+        });
+      }
+
+      function refreshLayout() {
+        ringWindows = readRingWindows();
+      }
+
       function resize() {
         state.width = window.innerWidth;
         state.height = window.innerHeight;
@@ -291,6 +384,7 @@
         camera.updateProjectionMatrix();
         renderer.setSize(state.width, state.height, false);
         renderer.setPixelRatio(getPixelRatio());
+        refreshLayout();
       }
 
       function setScrollProgress(progress) {
@@ -302,25 +396,66 @@
         state.targetScroll = progress;
       }
 
+      /**
+       * Salta al progreso indicado sin animación. Se usa al navegar por anclas:
+       * el fondo no recorre todos los aros, aparece directamente en su nuevo
+       * estado (el fundido lo cubre desde CSS).
+       */
+      function snapToScrollProgress(progress) {
+        const value = clamp(progress, 0, 1);
+        state.scroll = value;
+        state.targetScroll = value;
+        applyScrollState(value);
+        renderer.render(scene, camera);
+      }
+
       function setPointerPosition(clientX, clientY) {
         state.targetMouseX = (clientX / state.width - 0.5) * 2;
         state.targetMouseY = (clientY / state.height - 0.5) * 2;
       }
 
       function applyScrollState(progress) {
-        camera.position.z = lerp(18, -44, progress);
-        camera.position.y =
-          lerp(0.5, -0.6, progress) + Math.sin(progress * Math.PI * 2) * 0.25;
+        const time = (performance.now() - startTime) * 0.001;
+        const timeline = resolveArmillaryTimeline(progress, ringWindows);
+        const pulse = timeline.activePulse;
+        const baseZ = lerp(CAMERA_BASE_Z, CAMERA_END_Z, progress);
+
+        // Al atravesar el aro la cámara se centra: deja de balancearse para que el
+        // pasillo quede justo delante y el efecto se lea como un túnel.
+        const settle = 1 - pulse * 0.92;
+
+        const cameraZ = baseZ - pulse * (baseZ - CAMERA_PASS_Z);
+        camera.position.z = cameraZ;
         camera.position.x =
-          lerp(0.2, -0.4, progress) + Math.sin(progress * Math.PI) * 0.45;
+          (Math.sin(progress * Math.PI * 1.35) * 0.4 + state.mouseX * 0.7) * settle;
+        camera.position.y =
+          0.25 * (1 - pulse * 0.6) +
+          (Math.cos(progress * Math.PI * 1.08) * 0.25 - state.mouseY * 0.5) * settle;
 
-        camera.rotation.y = lerp(0.015, -0.05, progress) + state.mouseX * 0.01;
-        camera.rotation.x = lerp(0, 0.03, progress) + -state.mouseY * 0.008;
+        lookTarget.set(
+          state.mouseX * 0.9 * settle,
+          -state.mouseY * 0.6 * settle,
+          0
+        );
+        camera.lookAt(lookTarget);
 
-        world.rotation.y = progress * 0.08 + state.mouseX * 0.015;
+        // Los keyframes mueven el conjunto (núcleo + aros) sin tocar su escala.
+        const offset = resolveArmillaryPosition(progress);
+        armillary.group.position.set(offset.x, offset.y, offset.z);
+
+        updateArmillarySphere(armillary, {
+          time,
+          progress,
+          activePulse: pulse,
+          ringStates: timeline.rings,
+          cameraZ,
+          coreReferenceZ: CAMERA_BASE_Z,
+          tanHalfFov: TAN_HALF_FOV,
+          aspect: camera.aspect
+        });
+
+        world.rotation.y = progress * 0.1 + state.mouseX * 0.015;
         world.rotation.x = state.mouseY * 0.008;
-
-        const time = performance.now() * 0.001;
 
         driftStarfield(starfield, time);
         animateSpaceDust(dust, time, progress);
@@ -357,8 +492,10 @@
 
       return {
         resize,
+        refreshLayout,
         setScrollProgress,
         initializeScrollProgress,
+        snapToScrollProgress,
         setPointerPosition,
         renderInitialFrame,
         start,
@@ -370,6 +507,1006 @@
       return Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
     }
     exports["createAnimatedScene"] = createAnimatedScene;
+  },
+  "src/features/background-scene/domain/armillary-keyframes.js": function (module, exports, __require) {
+    // --- src/features/background-scene/domain/armillary-keyframes.js ---
+    const { clamp } = __require("src/shared/math.js");
+
+    /**
+     * Keyframes de posición del conjunto (núcleo + aros), medidos en progreso de
+     * scroll 0..1. Edita esta lista para mover la esfera: cada entrada coloca el
+     * grupo en (x, y, z) cuando el scroll alcanza `at`.
+     *
+     * La interpolación usa suavizado para que los cambios no se noten a saltos.
+     * Mantén `z` en 0 si quieres que el núcleo conserve siempre el mismo tamaño
+     * aparente.
+     */
+
+    // export const ARMILLARY_POSITION_KEYFRAMES = [
+    //   { at: 0, x: 5.5, y: 0, z: 0 },
+    //   { at: 0.15, x: 0, y: 0, z: 0 },
+    //   { at: 0.2, x: 0, y: 5, z: 0 },
+    //   { at: 0.35, x: 0, y: 0, z: 0 },
+    //   { at: 0.4, x: -4, y: -2, z: 0 },
+    //   { at: 0.55, x: 0, y: 0, z: 0 },
+    //   { at: 0.6, x: 5, y: 4, z: 0 },
+    //   { at: 0.75, x: 0, y: 0, z: 0 },
+    //   { at: 0.8, x: 0, y: -0.08, z: 0 },
+    //   { at: 0.95, x: 0, y: 0, z: 0 },
+    //   { at: 1, x: 0, y: -4, z: 0 }
+    // ];
+
+
+    const ARMILLARY_POSITION_KEYFRAMES = [
+      { at: 0, x: 5.5, y: 0, z: 0 },
+      { at: 0.15, x: 0, y: 0, z: 0 },
+      { at: 0.2, x: 0, y: 0, z: 0 },
+      { at: 0.35, x: 0, y: 0, z: 0 },
+      { at: 0.4, x: 0, y: 0, z: 0 },
+      { at: 0.55, x: 0, y: 0, z: 0 },
+      { at: 0.6, x: 0, y: 0, z: 0 },
+      { at: 0.75, x: 0, y: 0, z: 0 },
+      { at: 0.8, x: 0, y: 0, z: 0 },
+      { at: 0.95, x: 0, y: 0, z: 0 },
+      { at: 1, x: 0, y: -4, z: 0 }
+    ];
+
+    const smoothstep = (value) => value * value * (3 - 2 * value);
+
+    const toKeyframe = (keyframe) => {
+      if (!keyframe || !Number.isFinite(keyframe.at)) return null;
+
+      return {
+        at: keyframe.at,
+        x: Number.isFinite(keyframe.x) ? keyframe.x : 0,
+        y: Number.isFinite(keyframe.y) ? keyframe.y : 0,
+        z: Number.isFinite(keyframe.z) ? keyframe.z : 0
+      };
+    };
+
+    /**
+     * Devuelve la posición del grupo para un progreso de scroll dado.
+     *
+     * Es una función pura: recibe los keyframes ya en memoria y no toca el DOM ni
+     * Three.js, así que se puede probar sin navegador.
+     */
+    function resolveArmillaryPosition(
+      progress,
+      keyframes = ARMILLARY_POSITION_KEYFRAMES
+    ) {
+      const safeKeyframes = Array.isArray(keyframes)
+        ? keyframes.map(toKeyframe).filter(Boolean).sort((a, b) => a.at - b.at)
+        : [];
+
+      if (safeKeyframes.length === 0) {
+        return { x: 0, y: 0, z: 0 };
+      }
+
+      const value = clamp(progress, 0, 1);
+
+      if (value <= safeKeyframes[0].at) return pick(safeKeyframes[0]);
+      if (value >= safeKeyframes[safeKeyframes.length - 1].at) {
+        return pick(safeKeyframes[safeKeyframes.length - 1]);
+      }
+
+      for (let index = 1; index < safeKeyframes.length; index += 1) {
+        const next = safeKeyframes[index];
+
+        if (value <= next.at) {
+          const previous = safeKeyframes[index - 1];
+          const span = next.at - previous.at;
+          const amount = span <= 0 ? 1 : smoothstep((value - previous.at) / span);
+
+          return {
+            x: previous.x + (next.x - previous.x) * amount,
+            y: previous.y + (next.y - previous.y) * amount,
+            z: previous.z + (next.z - previous.z) * amount
+          };
+        }
+      }
+
+      return pick(safeKeyframes[safeKeyframes.length - 1]);
+    }
+
+    function pick({ x, y, z }) {
+      return { x, y, z };
+    }
+    exports["ARMILLARY_POSITION_KEYFRAMES"] = ARMILLARY_POSITION_KEYFRAMES;
+    exports["resolveArmillaryPosition"] = resolveArmillaryPosition;
+  },
+  "src/features/background-scene/domain/armillary-timeline.js": function (module, exports, __require) {
+    // --- src/features/background-scene/domain/armillary-timeline.js ---
+    const { clamp, smoothstep } = __require("src/shared/math.js");
+
+    // Si una escena no deja hueco con la siguiente, el aro aún necesita una
+    // ventana mínima para poder abrirse y cerrarse.
+    const MIN_PULSE_HALF_WIDTH = 0.02;
+
+    // La cámara empieza a acercarse mucho antes del hueco para que el zoom sea
+    // largo y progresivo. La salida se mantiene corta: al empezar la siguiente
+    // escena la cámara ya está de nuevo en su distancia de reposo.
+    const CAMERA_APPROACH_FACTOR = 2.6;
+    const CAMERA_EXIT_FACTOR = 1;
+
+    // El aro termina de crecer un poco antes del centro del hueco, para que ya
+    // esté abierto cuando la cámara empieza a atravesarlo.
+    const RING_FULL_GROWTH_OFFSET = 0.35;
+
+    // Tras atravesar el aro, este no se funde: sigue creciendo hasta salir del
+    // encuadre. El factor multiplica su escala de pico. Es solo el valor de
+    // respaldo: en pantalla se calcula el crecimiento necesario para que el aro
+    // cruce el borde del encuadre al final de su salida, sea cual sea el aspecto.
+    const RING_EXIT_SCALE = 6;
+    const RING_EXIT_OVERSHOOT = 1.02;
+
+    // Margen extra para dejar de dibujar el aro cuando ya no toca el encuadre.
+    // Cubre el grosor del halo para que no se recorte de golpe en las esquinas.
+    const RING_HIDE_MARGIN = 0.08;
+
+    const clamp01 = (value) => clamp(value, 0, 1);
+
+    /**
+     * Traduce el progreso global de scroll (0..1) al estado de la esfera armilar.
+     *
+     * `windows` es la lista de huecos entre escenas, cada uno con su centro y su
+     * media anchura en progreso (0..1). Cada aro crece durante toda la escena
+     * anterior y la cámara lo atraviesa en el centro del hueco.
+     *
+     * Cada aro devuelve:
+     * - `growth`: 0..1 mientras se acerca y se abre hasta su tamaño de pico.
+     * - `exit`: 0..1 después del centro; sigue creciendo sin desvanecerse hasta
+     *   salir del encuadre y desaparecer.
+     * - `energy`: cuánto se orienta hacia la cámara.
+     *
+     * Es una función pura para poder probarla sin navegador.
+     */
+    function resolveArmillaryTimeline(progress, windows) {
+      const safeWindows = Array.isArray(windows)
+        ? windows.filter(
+            (window) =>
+              window &&
+              Number.isFinite(window.center) &&
+              Number.isFinite(window.halfWidth) &&
+              window.halfWidth > 0
+          )
+        : [];
+
+      const value = clamp01(progress);
+
+      if (safeWindows.length === 0) {
+        return { activeIndex: 0, activePulse: 0, rings: [], passedCount: 0 };
+      }
+
+      let activeIndex = 0;
+      let distance = Infinity;
+
+      safeWindows.forEach((window, index) => {
+        const currentDistance = Math.abs(value - window.center);
+        if (currentDistance < distance) {
+          distance = currentDistance;
+          activeIndex = index;
+        }
+      });
+
+      const activeWindow = safeWindows[activeIndex];
+      const activeDelta = value - activeWindow.center;
+      const approachHalfWidth =
+        activeWindow.halfWidth * CAMERA_APPROACH_FACTOR;
+      const exitHalfWidth = activeWindow.halfWidth * CAMERA_EXIT_FACTOR;
+
+      const activePulse =
+        activeDelta <= 0
+          ? smoothstep(clamp01(1 + activeDelta / approachHalfWidth))
+          : smoothstep(clamp01(1 - activeDelta / exitHalfWidth));
+
+      const rings = safeWindows.map((window, index) => {
+        // delta < 0: el aro aún está delante; delta > 0: la cámara ya lo pasó.
+        const delta = value - window.center;
+
+        // Cada aro crece durante todo el tramo que va desde el aro anterior hasta
+        // el suyo. Así el zoom dura toda la escena y nunca hay dos aros futuros
+        // creciendo a la vez.
+        const previousCenter = index === 0 ? 0 : safeWindows[index - 1].center;
+        const growthEnd =
+          window.center - window.halfWidth * RING_FULL_GROWTH_OFFSET;
+        const growthSpan = Math.max(1e-6, growthEnd - previousCenter);
+        const growth = smoothstep(
+          clamp01((value - previousCenter) / growthSpan)
+        );
+
+        const exit = delta <= 0 ? 0 : smoothstep(clamp01(delta / window.halfWidth));
+
+        return {
+          growth: delta <= 0 ? growth : 1,
+          exit,
+          energy: delta <= 0 ? growth : 1
+        };
+      });
+
+      const passedCount = safeWindows.reduce(
+        (count, window) =>
+          count + (value > window.center + window.halfWidth ? 1 : 0),
+        0
+      );
+
+      return { activeIndex, activePulse, rings, passedCount };
+    }
+
+    /**
+     * Escala de un aro teniendo en cuenta la distancia real de la cámara.
+     *
+     * Los aros que no están creciendo se compensan con la distancia para que su
+     * tamaño en pantalla no cambie cuando la cámara se acerca o se aleja. El aro
+     * activo añade su crecimiento de pico por encima de esa compensación, y el aro
+     * recién atravesado sigue expandiéndose hasta salir del encuadre.
+     *
+     * Es una función pura para poder probarla sin navegador.
+     */
+    function resolveRingScale({
+      growth,
+      exit,
+      maxScale,
+      distance,
+      referenceDistance,
+      exitGrowth = RING_EXIT_SCALE
+    }) {
+      const safeReference = Math.max(
+        0.001,
+        Number.isFinite(referenceDistance) ? referenceDistance : 1
+      );
+      const safeDistance = Math.max(
+        0.001,
+        Number.isFinite(distance) ? distance : safeReference
+      );
+      const safeMaxScale = Number.isFinite(maxScale) ? maxScale : 1;
+      const safeExitGrowth =
+        Number.isFinite(exitGrowth) && exitGrowth > 0
+          ? exitGrowth
+          : RING_EXIT_SCALE;
+
+      const compensation = safeDistance / safeReference;
+      const peakScale = safeMaxScale * (safeReference / safeDistance);
+      const growthScale = 1 + clamp01(growth) * (peakScale - 1);
+      const exitScale = 1 + clamp01(exit) * safeExitGrowth;
+
+      return compensation * growthScale * exitScale;
+    }
+
+    /**
+     * Crecimiento de salida necesario para que el aro cruce el borde del encuadre
+     * al final de su ventana de salida, independientemente del aspecto de la
+     * pantalla y de la distancia de la cámara. `overshoot` > 1 lo hace desaparecer
+     * un poco antes de terminar la ventana.
+     *
+     * Es una función pura para poder probarla sin navegador.
+     */
+    function resolveExitGrowth({
+      tanHalfFov,
+      aspect,
+      distance,
+      radius,
+      maxScale,
+      groupScale = 1,
+      margin = RING_HIDE_MARGIN,
+      overshoot = RING_EXIT_OVERSHOOT
+    }) {
+      const values = [tanHalfFov, aspect, distance, radius, maxScale, groupScale];
+
+      if (!values.every(Number.isFinite) || tanHalfFov <= 0 || aspect <= 0) {
+        return RING_EXIT_SCALE;
+      }
+
+      const frameRadius = Math.hypot(1, aspect) + margin;
+      const target = frameRadius * overshoot;
+      const denominator = Math.abs(radius * maxScale * groupScale);
+
+      if (denominator < 1e-6) return RING_EXIT_SCALE;
+
+      return Math.max(
+        0.5,
+        (target * tanHalfFov * Math.max(0.001, distance)) / denominator - 1
+      );
+    }
+
+    /**
+     * Calcula, para cada hueco entre escenas, el centro y la media anchura de la
+     * ventana en la que su aro debe crecer. Usa posiciones reales del DOM para
+     * que el efecto coincida con el scroll aunque cambie el tamaño del viewport.
+     */
+    function resolveRingWindows({
+      sectionTops,
+      sectionHeights,
+      scrollHeight,
+      viewportHeight
+    }) {
+      if (
+        !Array.isArray(sectionTops) ||
+        !Array.isArray(sectionHeights) ||
+        sectionTops.length < 2 ||
+        sectionTops.length !== sectionHeights.length
+      ) {
+        return [];
+      }
+
+      const maxScroll = Math.max(1, scrollHeight - viewportHeight);
+      const windows = [];
+
+      // Un aro por cada escena que sigue al hero.
+      for (let index = 0; index < sectionTops.length - 1; index += 1) {
+        const sectionBottom = sectionTops[index] + sectionHeights[index];
+        const nextTop = sectionTops[index + 1];
+        const gap = Math.max(0, nextTop - sectionBottom);
+        const center = (sectionBottom + nextTop) / 2;
+
+        windows.push({
+          center: clamp(center / maxScroll, 0, 1),
+          halfWidth: Math.max(MIN_PULSE_HALF_WIDTH, gap / 2 / maxScroll)
+        });
+      }
+
+      return windows;
+    }
+
+    /**
+     * Indica si un aro sigue tocando el encuadre. Mientras crece tras el paso,
+     * sus arcos se acercan a las esquinas; cuando supera el radio de la pantalla
+     * deja de dibujarse, sin fundido, y la bola pierde esa capa.
+     */
+    function isRingVisible(
+      { radius, scale, groupScale = 1, cameraZ, groupZ = 0 },
+      { tanHalfFov, aspect, margin = RING_HIDE_MARGIN }
+    ) {
+      if (!Number.isFinite(radius) || !Number.isFinite(scale)) return false;
+
+      const distance = Math.max(0.001, cameraZ - groupZ);
+      const apparent =
+        (radius * Math.abs(scale) * groupScale) / (tanHalfFov * distance);
+      const frameRadius = Math.hypot(1, aspect) + margin;
+
+      return apparent <= frameRadius;
+    }
+    exports["RING_EXIT_SCALE"] = RING_EXIT_SCALE;
+    exports["RING_EXIT_OVERSHOOT"] = RING_EXIT_OVERSHOOT;
+    exports["RING_HIDE_MARGIN"] = RING_HIDE_MARGIN;
+    exports["resolveArmillaryTimeline"] = resolveArmillaryTimeline;
+    exports["resolveRingScale"] = resolveRingScale;
+    exports["resolveExitGrowth"] = resolveExitGrowth;
+    exports["resolveRingWindows"] = resolveRingWindows;
+    exports["isRingVisible"] = isRingVisible;
+  },
+  "src/features/background-scene/infrastructure/armillary-sphere.js": function (module, exports, __require) {
+    // --- src/features/background-scene/infrastructure/armillary-sphere.js ---
+    const { clamp, smoothstep } = __require("src/shared/math.js");
+    const { isRingVisible,
+      resolveExitGrowth,
+      resolveRingScale } = __require("src/features/background-scene/domain/armillary-timeline.js");
+
+    /*
+     * Esfera armilar de energía.
+     *
+     * Cada aro representa una escena. Al atravesarlo, el aro sigue creciendo hasta
+     * salir del encuadre y deja de dibujarse: la bola pierde una capa. En la última
+     * escena solo queda el núcleo de energía, que conserva siempre su tamaño.
+     */
+
+    // El aro crece lo justo para que su borde roce el encuadre cuando la cámara
+    // llega al punto de paso. Los aros de mayor radio se normalizan para que todos
+    // alcancen el mismo tamaño aparente.
+    const MAX_RING_SCALE = 1.7;
+    const INTRO_DURATION = 1.6;
+
+    // El núcleo compensa el zoom de la cámara para no cambiar nunca de tamaño.
+    const CORE_MIN_SCALE = 0.35;
+    const CORE_MAX_SCALE = 1.2;
+    const FLASH_SCALE = 2.4;
+
+    const RING_RADII = [2.78, 2.98, 3.18, 3.38, 3.58];
+
+    // Cada posición define la orientación base del toro (plano XY, normal +Z).
+    const RING_ORIENTATIONS = [
+      { x: Math.PI / 2, y: 0, z: 0 }, // ecuador
+      { x: 0, y: Math.PI / 3, z: 0 }, // meridiano 60º
+      { x: 1.15, y: 0.42, z: 0.18 }, // eclíptica
+      { x: 0, y: 0, z: 0 }, // meridiano frontal
+      { x: 0, y: -Math.PI / 3, z: 0 } // meridiano -60º
+    ];
+
+    const RING_COLOR = 0x9ed4ff;
+    const RING_GLOW_COLOR = 0x4f9fe2;
+    // Grosor del aro y de su halo. Al aumentarlo, el aro gana presencia sin
+    // cambiar su radio ni el tamaño aparente de la bola.
+    const RING_TUBE = 0.032;
+    const RING_GLOW_TUBE = 0.095;
+
+    const LINE_BASE_OPACITY = 0.72;
+    const GLOW_BASE_OPACITY = 0.09;
+    const POINTS_BASE_OPACITY = 0.55;
+
+    const POINTS_MOBILE = 80;
+    const POINTS_DESKTOP = 140;
+
+    function createArmillarySphere(THREE, { isMobile = false, ringCount = 5 } = {}) {
+      const safeRingCount = Math.max(1, Math.floor(ringCount));
+      const group = new THREE.Group();
+      group.name = 'armillary-sphere';
+
+      const pointCount = isMobile ? POINTS_MOBILE : POINTS_DESKTOP;
+      const rings = [];
+
+      for (let index = 0; index < safeRingCount; index += 1) {
+        const radius = RING_RADII[index % RING_RADII.length];
+
+        const ring = createRing(THREE, {
+          index,
+          radius,
+          // Todos los aros deben acabar con el mismo radio efectivo al expandirse:
+          // los que parten de un radio mayor crecen menos.
+          maxScale: (RING_RADII[0] / radius) * MAX_RING_SCALE,
+          orientation: RING_ORIENTATIONS[index % RING_ORIENTATIONS.length],
+          pointCount,
+          isMobile
+        });
+
+        rings.push(ring);
+        group.add(ring.group);
+      }
+
+      // Núcleo de energía: una esfera de plasma, no una figura geométrica. Se
+      // agrupa aparte para compensar el zoom de la cámara y mantener su tamaño.
+      const coreGroup = new THREE.Group();
+      coreGroup.name = 'armillary-core';
+      group.add(coreGroup);
+
+      const core = createEnergyCore(THREE);
+      coreGroup.add(core.mesh);
+
+      const nucleus = createGlowSprite(THREE, {
+        name: 'armillary-nucleus',
+        scale: 2.1,
+        opacity: 0.88,
+        stops: [
+          [0, 'rgba(255, 255, 255, 0.95)'],
+          [0.18, 'rgba(196, 236, 255, 0.62)'],
+          [0.52, 'rgba(112, 184, 245, 0.2)'],
+          [1, 'rgba(70, 140, 210, 0)']
+        ]
+      });
+      coreGroup.add(nucleus.sprite);
+
+      const glow = createGlowSprite(THREE, {
+        name: 'armillary-glow',
+        scale: 4.4,
+        opacity: 0.5,
+        stops: [
+          [0, 'rgba(210, 238, 255, 0.9)'],
+          [0.22, 'rgba(140, 198, 245, 0.45)'],
+          [0.55, 'rgba(80, 142, 212, 0.14)'],
+          [1, 'rgba(60, 110, 180, 0)']
+        ]
+      });
+      coreGroup.add(glow.sprite);
+
+      // Destello que acompaña al paso del aro. Vive en el núcleo para que su
+      // tamaño en pantalla también se mantenga estable.
+      const flash = createPassFlash(THREE);
+      coreGroup.add(flash.sprite);
+
+      // Orientación que hace que un aro mire de frente a la cámara (normal +Z).
+      const facingQuaternion = new THREE.Quaternion().setFromEuler(
+        new THREE.Euler(0.06, 0.08, 0)
+      );
+
+      const groupScale = isMobile ? 0.82 : 1;
+      group.scale.setScalar(groupScale);
+
+      return {
+        group,
+        coreGroup,
+        rings,
+        core: core.mesh,
+        coreMaterial: core.material,
+        nucleus: nucleus.sprite,
+        nucleusMaterial: nucleus.material,
+        glow: glow.sprite,
+        glowMaterial: glow.material,
+        flash: flash.sprite,
+        flashMaterial: flash.material,
+        facingQuaternion,
+        inverseGroupQuaternion: new THREE.Quaternion(),
+        localFacingQuaternion: new THREE.Quaternion()
+      };
+    }
+
+    function updateArmillarySphere(
+      armillary,
+      {
+        time,
+        progress,
+        activePulse,
+        ringStates = [],
+        cameraZ,
+        coreReferenceZ,
+        tanHalfFov,
+        aspect
+      }
+    ) {
+      const introProgress = smoothstep(clamp(time / INTRO_DURATION, 0, 1));
+      const pulse = clamp(activePulse, 0, 1);
+      const group = armillary.group;
+      const groupZ = group.position.z;
+      const groupScale = group.scale.x;
+
+      // Distancia real de la cámara al plano de los aros. Se usa tanto para el
+      // núcleo como para compensar el tamaño aparente de los aros.
+      const safeReferenceZ = Number.isFinite(coreReferenceZ) ? coreReferenceZ : 1;
+      const safeCameraZ = Number.isFinite(cameraZ) ? cameraZ : safeReferenceZ;
+      const cameraDistance = Math.max(0.001, safeCameraZ - groupZ);
+
+      // La bola gira siempre; el scroll añade un giro extra entre escenas.
+      group.rotation.y = time * 0.055 + progress * 0.85;
+      group.rotation.x = Math.sin(time * 0.12) * 0.055;
+      group.rotation.z = Math.cos(time * 0.085) * 0.035;
+
+      // El aro activo debe mirar a cámara en espacio de mundo, no de la bola.
+      armillary.inverseGroupQuaternion.copy(group.quaternion).invert();
+      armillary.localFacingQuaternion
+        .copy(armillary.inverseGroupQuaternion)
+        .multiply(armillary.facingQuaternion);
+
+      for (let index = 0; index < armillary.rings.length; index += 1) {
+        updateRing(armillary.rings[index], {
+          state: ringStates[index],
+          time,
+          introProgress,
+          localFacingQuaternion: armillary.localFacingQuaternion,
+          cameraZ: safeCameraZ,
+          groupZ,
+          groupScale,
+          referenceZ: safeReferenceZ,
+          tanHalfFov,
+          aspect
+        });
+      }
+
+      // El plasma hierve con el tiempo y se aviva al atravesar un aro.
+      armillary.coreMaterial.uniforms.uTime.value = time;
+      armillary.coreMaterial.uniforms.uOpacity.value =
+        introProgress * (0.85 + pulse * 0.15);
+
+      // El núcleo no crece nunca: compensa la distancia de la cámara para
+      // conservar siempre el mismo tamaño en pantalla.
+      const coreScale = clamp(
+        cameraDistance / safeReferenceZ,
+        CORE_MIN_SCALE,
+        CORE_MAX_SCALE
+      );
+      armillary.coreGroup.scale.setScalar(coreScale);
+
+      armillary.nucleus.scale.set(2.1, 2.1, 1);
+      armillary.nucleusMaterial.opacity =
+        introProgress * (0.82 + pulse * 0.18);
+
+      armillary.glowMaterial.opacity = (0.42 + pulse * 0.3) * introProgress;
+      armillary.glow.scale.set(4.4, 4.4, 1);
+
+      // El destello solo cambia de brillo, nunca de tamaño.
+      const flashAmount = Math.pow(pulse, 3);
+      armillary.flashMaterial.opacity = flashAmount * 0.26 * introProgress;
+      armillary.flash.scale.set(FLASH_SCALE, FLASH_SCALE, 1);
+    }
+
+    function disposeArmillarySphere(armillary) {
+      armillary.group.traverse((object) => {
+        if (object.geometry) object.geometry.dispose();
+
+        const materials = Array.isArray(object.material)
+          ? object.material
+          : [object.material];
+
+        materials.forEach((material) => {
+          if (!material) return;
+          if (material.map) material.map.dispose();
+          material.dispose();
+        });
+      });
+    }
+
+    function updateRing(
+      ring,
+      {
+        state,
+        time,
+        introProgress,
+        localFacingQuaternion,
+        cameraZ,
+        groupZ,
+        groupScale,
+        referenceZ,
+        tanHalfFov,
+        aspect
+      }
+    ) {
+      const growth = clamp(state?.growth ?? 0, 0, 1);
+      const exit = clamp(state?.exit ?? 0, 0, 1);
+      const energy = clamp(state?.energy ?? 0, 0, 1);
+
+      const distance = Math.max(0.001, cameraZ - groupZ);
+
+      // La escala compensa la distancia de la cámara para que los aros que no
+      // están creciendo conserven su tamaño en pantalla. El crecimiento y la
+      // salida se aplican por encima, así que solo el aro activo se expande.
+      //
+      // El crecimiento de salida se calcula para que el aro cruce el borde del
+      // encuadre al final de su ventana: así se mantiene enorme mientras el
+      // contenido de la siguiente escena llega al centro y desaparece justo ahí,
+      // sin depender del aspecto de la pantalla.
+      const exitGrowth = resolveExitGrowth({
+        tanHalfFov,
+        aspect,
+        distance,
+        radius: ring.radius,
+        maxScale: ring.maxScale,
+        groupScale
+      });
+
+      const scale = resolveRingScale({
+        growth,
+        exit,
+        maxScale: ring.maxScale,
+        distance,
+        referenceDistance: referenceZ,
+        exitGrowth
+      });
+
+      // Tras el paso, el aro no se funde: multiplica su escala hasta que sus arcos
+      // salen del encuadre. Solo entonces deja de dibujarse.
+      ring.group.scale.setScalar(scale);
+      ring.group.quaternion
+        .copy(ring.baseQuaternion)
+        .slerp(localFacingQuaternion, energy);
+
+      const canProject = Number.isFinite(tanHalfFov) && Number.isFinite(aspect);
+
+      ring.group.visible =
+        !canProject ||
+        isRingVisible(
+          {
+            radius: ring.radius,
+            scale,
+            groupScale,
+            cameraZ,
+            groupZ
+          },
+          { tanHalfFov, aspect }
+        );
+
+      if (!ring.group.visible) return;
+
+      ring.points.rotation.z = time * 0.06 + ring.phase;
+
+      const dim = 1 - energy * 0.42;
+
+      ring.lineMaterial.opacity =
+        ring.baseLineOpacity * dim * (1 + energy * 0.9) * introProgress;
+      ring.glowMaterial.opacity =
+        ring.baseGlowOpacity * (1 + energy * 1.6) * introProgress;
+      ring.pointsMaterial.opacity =
+        ring.basePointsOpacity * dim * (1 + energy * 0.9) * introProgress;
+    }
+
+    function createRing(
+      THREE,
+      { index, radius, maxScale, orientation, pointCount, isMobile }
+    ) {
+      const ringGroup = new THREE.Group();
+      ringGroup.quaternion.setFromEuler(
+        new THREE.Euler(orientation.x, orientation.y, orientation.z, 'XYZ')
+      );
+
+      const lineMaterial = new THREE.MeshBasicMaterial({
+        color: RING_COLOR,
+        transparent: true,
+        opacity: LINE_BASE_OPACITY,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false
+      });
+
+      const lineGeometry = new THREE.TorusGeometry(
+        radius,
+        RING_TUBE,
+        8,
+        isMobile ? 170 : 260
+      );
+      const line = new THREE.Mesh(lineGeometry, lineMaterial);
+      ringGroup.add(line);
+
+      const glowMaterial = new THREE.MeshBasicMaterial({
+        color: RING_GLOW_COLOR,
+        transparent: true,
+        opacity: GLOW_BASE_OPACITY,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false
+      });
+
+      const glowGeometry = new THREE.TorusGeometry(
+        radius,
+        RING_GLOW_TUBE,
+        8,
+        isMobile ? 130 : 200
+      );
+      ringGroup.add(new THREE.Mesh(glowGeometry, glowMaterial));
+
+      const pointsMaterial = new THREE.PointsMaterial({
+        color: 0xffffff,
+        size: isMobile ? 0.045 : 0.035,
+        vertexColors: true,
+        transparent: true,
+        opacity: POINTS_BASE_OPACITY,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        sizeAttenuation: true,
+        toneMapped: false
+      });
+
+      const points = new THREE.Points(
+        createRingPoints(THREE, radius, pointCount),
+        pointsMaterial
+      );
+      points.rotation.z = index * 1.7;
+      ringGroup.add(points);
+
+      return {
+        group: ringGroup,
+        baseQuaternion: ringGroup.quaternion.clone(),
+        points,
+        lineMaterial,
+        glowMaterial,
+        pointsMaterial,
+        radius,
+        maxScale,
+        baseLineOpacity: LINE_BASE_OPACITY,
+        baseGlowOpacity: GLOW_BASE_OPACITY,
+        basePointsOpacity: POINTS_BASE_OPACITY,
+        phase: index * 1.13
+      };
+    }
+
+    function createRingPoints(THREE, radius, count) {
+      const positions = new Float32Array(count * 3);
+      const colors = new Float32Array(count * 3);
+      const color = new THREE.Color(0xbfe4ff);
+
+      for (let index = 0; index < count; index += 1) {
+        const offset = index * 3;
+        const angle = (index / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.03;
+        const pointRadius = radius + (Math.random() - 0.5) * 0.05;
+        const intensity = 0.55 + Math.random() * 0.45;
+
+        positions[offset] = Math.cos(angle) * pointRadius;
+        positions[offset + 1] = Math.sin(angle) * pointRadius;
+        positions[offset + 2] = (Math.random() - 0.5) * 0.06;
+
+        colors[offset] = color.r * intensity;
+        colors[offset + 1] = color.g * intensity;
+        colors[offset + 2] = color.b * intensity;
+      }
+
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+      return geometry;
+    }
+
+    function createEnergyCore(THREE) {
+      const uniforms = {
+        uTime: { value: 0 },
+        uOpacity: { value: 1 }
+      };
+
+      const material = new THREE.ShaderMaterial({
+        uniforms,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+        vertexShader: /* glsl */ `
+          uniform float uTime;
+
+          varying vec3 vWorldPosition;
+          varying vec3 vWorldNormal;
+          varying vec3 vViewDirection;
+
+          void main() {
+            // Ondulación orgánica: el plasma respira y pierde la silueta perfecta
+            // de esfera para leerse como energía y no como una figura geométrica.
+            float wobble =
+              sin(position.x * 3.1 + uTime * 1.4) *
+              sin(position.y * 2.7 - uTime * 1.1) *
+              sin(position.z * 3.4 + uTime * 0.9);
+
+            vec3 displaced = position + normal * wobble * 0.14;
+
+            vec4 worldPosition = modelMatrix * vec4(displaced, 1.0);
+            vWorldPosition = worldPosition.xyz;
+            vWorldNormal = normalize(mat3(modelMatrix) * normal);
+            vViewDirection = normalize(cameraPosition - worldPosition.xyz);
+            gl_Position = projectionMatrix * viewMatrix * worldPosition;
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform float uTime;
+          uniform float uOpacity;
+
+          varying vec3 vWorldPosition;
+          varying vec3 vWorldNormal;
+          varying vec3 vViewDirection;
+
+          float hash(vec3 point) {
+            return fract(sin(dot(point, vec3(127.1, 311.7, 74.7))) * 43758.5453123);
+          }
+
+          float noise(vec3 point) {
+            vec3 cell = floor(point);
+            vec3 local = fract(point);
+            local = local * local * (3.0 - 2.0 * local);
+
+            float n000 = hash(cell + vec3(0.0, 0.0, 0.0));
+            float n100 = hash(cell + vec3(1.0, 0.0, 0.0));
+            float n010 = hash(cell + vec3(0.0, 1.0, 0.0));
+            float n110 = hash(cell + vec3(1.0, 1.0, 0.0));
+            float n001 = hash(cell + vec3(0.0, 0.0, 1.0));
+            float n101 = hash(cell + vec3(1.0, 0.0, 1.0));
+            float n011 = hash(cell + vec3(0.0, 1.0, 1.0));
+            float n111 = hash(cell + vec3(1.0, 1.0, 1.0));
+
+            float nx00 = mix(n000, n100, local.x);
+            float nx10 = mix(n010, n110, local.x);
+            float nx01 = mix(n001, n101, local.x);
+            float nx11 = mix(n011, n111, local.x);
+            float nxy0 = mix(nx00, nx10, local.y);
+            float nxy1 = mix(nx01, nx11, local.y);
+
+            return mix(nxy0, nxy1, local.z);
+          }
+
+          float fbm(vec3 point) {
+            float value = 0.0;
+            float amplitude = 0.55;
+
+            for (int octave = 0; octave < 3; octave += 1) {
+              value += amplitude * noise(point);
+              point *= 2.03;
+              amplitude *= 0.5;
+            }
+
+            return value;
+          }
+
+          void main() {
+            vec3 normal = normalize(vWorldNormal);
+            vec3 viewDirection = normalize(vViewDirection);
+            float fresnel = pow(
+              1.0 - clamp(dot(normal, viewDirection), 0.0, 1.0),
+              2.2
+            );
+
+            vec3 flow = vec3(uTime * 0.08, uTime * 0.22, uTime * 0.13);
+            float plasma = fbm(vWorldPosition * 3.1 + flow);
+            float flicker = 0.5 + 0.5 * sin(uTime * 1.6 + plasma * 8.0);
+            float veins = smoothstep(0.2, 0.78, plasma * 0.85 + flicker * 0.18);
+
+            vec3 deep = vec3(0.03, 0.17, 0.42);
+            vec3 mid = vec3(0.2, 0.58, 0.95);
+            vec3 hot = vec3(0.72, 0.92, 1.0);
+
+            vec3 color = mix(deep, mid, veins);
+            color = mix(
+              color,
+              hot,
+              pow(fresnel, 2.0) * 0.85 + veins * 0.2
+            );
+
+            float alpha = (0.14 + fresnel * 0.55 + veins * 0.32) * uOpacity;
+            gl_FragColor = vec4(color, clamp(alpha, 0.0, 0.9));
+          }
+        `
+      });
+
+      const mesh = new THREE.Mesh(
+        new THREE.SphereGeometry(1.05, 48, 32),
+        material
+      );
+      mesh.name = 'armillary-energy-core';
+
+      return { mesh, material };
+    }
+
+    function createGlowSprite(THREE, { name, scale, opacity, stops }) {
+      const size = 256;
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+
+      const context = canvas.getContext('2d');
+      const gradient = context.createRadialGradient(
+        size / 2,
+        size / 2,
+        0,
+        size / 2,
+        size / 2,
+        size / 2
+      );
+
+      stops.forEach(([offset, color]) => gradient.addColorStop(offset, color));
+
+      context.fillStyle = gradient;
+      context.fillRect(0, 0, size, size);
+
+      const texture = new THREE.CanvasTexture(canvas);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      texture.minFilter = THREE.LinearFilter;
+      texture.magFilter = THREE.LinearFilter;
+
+      const material = new THREE.SpriteMaterial({
+        map: texture,
+        transparent: true,
+        opacity,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false
+      });
+
+      const sprite = new THREE.Sprite(material);
+      sprite.scale.set(scale, scale, 1);
+      sprite.name = name;
+
+      return { sprite, material };
+    }
+
+    function createPassFlash(THREE) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 256;
+      canvas.height = 256;
+
+      const context = canvas.getContext('2d');
+      const gradient = context.createRadialGradient(128, 128, 0, 128, 128, 128);
+
+      gradient.addColorStop(0, 'rgba(235, 248, 255, 0.95)');
+      gradient.addColorStop(0.28, 'rgba(170, 216, 255, 0.5)');
+      gradient.addColorStop(0.62, 'rgba(96, 160, 226, 0.16)');
+      gradient.addColorStop(1, 'rgba(60, 110, 180, 0)');
+
+      context.fillStyle = gradient;
+      context.fillRect(0, 0, 256, 256);
+
+      const texture = new THREE.CanvasTexture(canvas);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      texture.minFilter = THREE.LinearFilter;
+      texture.magFilter = THREE.LinearFilter;
+
+      const material = new THREE.SpriteMaterial({
+        map: texture,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        depthTest: false,
+        toneMapped: false
+      });
+
+      const sprite = new THREE.Sprite(material);
+      sprite.scale.set(1.6, 1.6, 1);
+      sprite.name = 'armillary-flash';
+      sprite.renderOrder = 3;
+
+      return { sprite, material };
+    }
+    exports["createArmillarySphere"] = createArmillarySphere;
+    exports["updateArmillarySphere"] = updateArmillarySphere;
+    exports["disposeArmillarySphere"] = disposeArmillarySphere;
   },
   "src/features/background-scene/infrastructure/starfield.js": function (module, exports, __require) {
     // --- src/features/background-scene/infrastructure/starfield.js ---
@@ -501,6 +1638,8 @@
   },
   "src/features/background-scene/infrastructure/static-scene.js": function (module, exports, __require) {
     // --- src/features/background-scene/infrastructure/static-scene.js ---
+    const { createArmillarySphere } = __require("src/features/background-scene/infrastructure/armillary-sphere.js");
+
     const FOG_COLOR = 0x0b1118;
     const FOG_DENSITY = 0.012;
     const CAMERA_FOV = 55;
@@ -511,7 +1650,7 @@
     const MOBILE_SCENE_BREAKPOINT = 768;
     const MAX_PIXEL_RATIO = 2;
 
-    function createStaticScene({ THREE, canvas }) {
+    function createStaticScene({ THREE, canvas, sceneCount = 6 }) {
       try {
         const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
         renderer.setPixelRatio(getPixelRatio());
@@ -532,6 +1671,14 @@
         scene.add(new THREE.AmbientLight(0xd7e6f2, 0.5));
 
         const isMobile = window.innerWidth < MOBILE_SCENE_BREAKPOINT;
+
+        const armillary = createArmillarySphere(THREE, {
+          isMobile,
+          ringCount: Math.max(1, sceneCount - 1)
+        });
+        armillary.group.rotation.set(0.06, 0.4, 0.03);
+        scene.add(armillary.group);
+
         const count = isMobile ? 500 : 900;
         const positions = new Float32Array(count * 3);
 
@@ -1219,10 +2366,21 @@
   "src/features/navigation/anchor-navigation.js": function (module, exports, __require) {
     // --- src/features/navigation/anchor-navigation.js ---
     const { prefersReducedMotion } = __require("src/shared/reduced-motion.js");
+    const { HEADER_GAP,
+      resolveSceneFocusTop } = __require("src/shared/scene-focus.js");
 
-    const HEADER_GAP = 12;
+    const SCENE_INNER_SELECTOR = '.scene-inner';
+    const FADE_CLASS = 'is-navigating';
+    const FADE_DURATION = 170;
 
-    function initAnchorNavigation({ header, onBeforeScroll = () => {} }) {
+    function initAnchorNavigation({
+      header,
+      onBeforeScroll = () => {},
+      onAfterScroll = () => {}
+    }) {
+      let pendingTimer = null;
+      let navigationToken = 0;
+
       document.addEventListener('click', (event) => {
         const anchor = event.target.closest('a[href^="#"]');
         if (!anchor) return;
@@ -1235,21 +2393,127 @@
 
         event.preventDefault();
         onBeforeScroll();
-        scrollToTarget(target, header);
-        history.pushState(null, '', href);
+
+        const top = Math.max(
+          resolveTargetTop(target, header ? header.offsetHeight : 0),
+          0
+        );
+        const token = (navigationToken += 1);
+
+        // Sin animación de scroll: recorrer toda la página activaría todos los
+        // aros intermedios. El fondo se funde y aparece ya en el nuevo estado.
+        if (prefersReducedMotion()) {
+          if (pendingTimer) window.clearTimeout(pendingTimer);
+          pendingTimer = null;
+          document.documentElement.classList.remove(FADE_CLASS);
+          jumpTo(top);
+          history.pushState(null, '', href);
+          onAfterScroll();
+          return;
+        }
+
+        document.documentElement.classList.add(FADE_CLASS);
+
+        if (pendingTimer) window.clearTimeout(pendingTimer);
+        pendingTimer = window.setTimeout(() => {
+          jumpTo(top);
+          history.pushState(null, '', href);
+          onAfterScroll();
+
+          requestAnimationFrame(() => {
+            if (token !== navigationToken) return;
+            document.documentElement.classList.remove(FADE_CLASS);
+            pendingTimer = null;
+          });
+        }, FADE_DURATION);
       });
     }
 
-    function scrollToTarget(target, header) {
-      const headerHeight = header ? header.offsetHeight : 0;
-      const top = target.getBoundingClientRect().top + window.scrollY - headerHeight - HEADER_GAP;
+    /**
+     * Fuerza un salto instantáneo aunque la hoja de estilos declare
+     * `scroll-behavior: smooth` en el elemento raíz. `instant` evita que el
+     * navegador programe un desplazamiento suave aunque la propiedad cambie.
+     */
+    function jumpTo(top) {
+      const root = document.documentElement;
+      const previous = root.style.scrollBehavior;
 
-      window.scrollTo({
-        top: Math.max(top, 0),
-        behavior: prefersReducedMotion() ? 'auto' : 'smooth'
+      root.style.scrollBehavior = 'auto';
+      window.scrollTo({ top, left: 0, behavior: 'instant' });
+      root.style.scrollBehavior = previous;
+    }
+
+    /**
+     * Las escenas son más altas que el viewport para dar aire a la animación 3D.
+     * Al navegar se apunta al contenido, no al borde superior de la sección, para
+     * no aterrizar en una zona vacía.
+     */
+    function resolveTargetTop(target, headerHeight) {
+      const targetTop = target.getBoundingClientRect().top + window.scrollY;
+
+      if (!target.classList.contains('scene') || target.classList.contains('scene--hero')) {
+        return targetTop - headerHeight - HEADER_GAP;
+      }
+
+      const inner = target.querySelector(SCENE_INNER_SELECTOR);
+      if (!inner) return targetTop - headerHeight - HEADER_GAP;
+
+      const innerRect = inner.getBoundingClientRect();
+
+      return resolveSceneFocusTop({
+        innerTop: innerRect.top + window.scrollY,
+        innerHeight: innerRect.height,
+        headerHeight,
+        viewportHeight: window.innerHeight
       });
     }
     exports["initAnchorNavigation"] = initAnchorNavigation;
+  },
+  "src/shared/scene-focus.js": function (module, exports, __require) {
+    // --- src/shared/scene-focus.js ---
+    // Separación entre la cabecera fija y el contenido al aterrizar en una escena.
+    const HEADER_GAP = 12;
+
+    /**
+     * Scroll en el que una escena queda "asentada": su contenido centrado en el
+     * área visible por debajo de la cabecera. Si el contenido es más alto que esa
+     * área, se alinea con el borde superior disponible.
+     *
+     * La usan tanto la navegación por anclas como la aparición del contenido, para
+     * que el fundido termine exactamente donde aterriza la navegación.
+     *
+     * Es una función pura para poder probarla sin navegador.
+     */
+    function resolveSceneFocusTop({
+      innerTop,
+      innerHeight,
+      headerHeight,
+      viewportHeight,
+      headerGap = HEADER_GAP
+    }) {
+      const safeInnerTop = Number.isFinite(innerTop) ? innerTop : 0;
+      const safeInnerHeight = Number.isFinite(innerHeight)
+        ? Math.max(0, innerHeight)
+        : 0;
+      const safeHeader = Number.isFinite(headerHeight)
+        ? Math.max(0, headerHeight)
+        : 0;
+      const safeViewport = Number.isFinite(viewportHeight)
+        ? Math.max(0, viewportHeight)
+        : 0;
+      const safeGap = Number.isFinite(headerGap) ? Math.max(0, headerGap) : 0;
+
+      const availableHeight = safeViewport - safeHeader - safeGap;
+
+      if (safeInnerHeight <= availableHeight) {
+        const visibleCenter = (safeHeader + safeViewport) / 2;
+        return safeInnerTop + safeInnerHeight / 2 - visibleCenter;
+      }
+
+      return safeInnerTop - safeHeader - safeGap;
+    }
+    exports["HEADER_GAP"] = HEADER_GAP;
+    exports["resolveSceneFocusTop"] = resolveSceneFocusTop;
   },
   "src/features/navigation/mobile-menu.js": function (module, exports, __require) {
     // --- src/features/navigation/mobile-menu.js ---
@@ -1319,22 +2583,44 @@
     // --- src/features/reveal/reveal-on-scroll.js ---
     const { selectAll } = __require("src/shared/dom.js");
     const { getReducedMotionQuery } = __require("src/shared/reduced-motion.js");
+    const { resolveSceneRevealOpacity } = __require("src/features/reveal/domain/scene-reveal.js");
 
     const OBSERVER_OPTIONS = {
       threshold: 0.12,
       rootMargin: '0px 0px -40px 0px'
     };
 
-    function initRevealOnScroll() {
+    // Con la escena 3D activa, el contenido de cada escena no entra elemento a
+    // elemento: se funde como bloque justo cuando la escena queda centrada.
+    const SCROLL_REVEAL_CLASS = 'has-scroll-reveal';
+    const CONTENT_VISIBLE_CLASS = 'is-content-visible';
+    const CONTENT_OPACITY_PROPERTY = '--scene-content-opacity';
+
+    const POINTER_THRESHOLD = 0.02;
+
+    // Las escenas estándar centran su contenido unos 20px antes de que su borde
+    // superior llegue al viewport. Ese es también el punto en el que el aro
+    // anterior termina de salir del encuadre. Usamos la misma referencia para
+    // todas las escenas, incluidas las que son más altas que la pantalla: si
+    // usáramos el centro real de esas, el contenido aparecería con retraso.
+    const REVEAL_SCENE_LEAD = 20;
+
+    function initRevealOnScroll({ scrollDriven = false } = {}) {
       const elements = selectAll('.reveal');
       const reducedMotion = getReducedMotionQuery();
+      let stopScrollDriven = null;
 
       const revealAll = () => {
+        stopScrollDriven?.();
+        stopScrollDriven = null;
+        resetScrollDrivenReveal();
         elements.forEach((element) => element.classList.add('is-visible'));
       };
 
       if (reducedMotion.matches || !('IntersectionObserver' in window)) {
         revealAll();
+      } else if (scrollDriven) {
+        stopScrollDriven = observeScrollDrivenScenes(elements);
       } else {
         observeElements(elements);
       }
@@ -1345,6 +2631,8 @@
     }
 
     function observeElements(elements) {
+      if (elements.length === 0) return;
+
       const observer = new IntersectionObserver((entries) => {
         entries.forEach((entry) => {
           if (!entry.isIntersecting) return;
@@ -1355,7 +2643,157 @@
 
       elements.forEach((element) => observer.observe(element));
     }
+
+    /**
+     * Funde el contenido de cada escena al quedar centrado.
+     *
+     * El hero conserva su entrada por IntersectionObserver. El resto de escenas
+     * muestra todos sus elementos a la vez y es el contenedor el que aparece con
+     * una curva ease-in: primero un asomo muy tenue, cuando el aro ya es enorme,
+     * y después la opacidad completa justo cuando el aro termina de salir y la
+     * escena ocupa su sitio.
+     */
+    function observeScrollDrivenScenes(elements) {
+      const scenes = selectAll('.scene[data-scene]');
+
+      if (scenes.length < 2) {
+        observeElements(elements);
+        return null;
+      }
+
+      document.documentElement.classList.add(SCROLL_REVEAL_CLASS);
+
+      const heroElements = elements.filter((element) =>
+        element.closest('.scene--hero')
+      );
+      observeElements(heroElements);
+
+      elements.forEach((element) => {
+        if (!element.closest('.scene--hero')) {
+          element.classList.add('is-visible');
+        }
+      });
+
+      let stopped = false;
+      let sceneMetrics = [];
+      const sceneState = scenes.map(() => ({ opacity: -1, visible: false }));
+
+      const measureScenes = () => {
+        if (stopped) return;
+
+        sceneMetrics = scenes.map((scene) => {
+          const sceneRect = scene.getBoundingClientRect();
+
+          return {
+            // Punto de referencia del fundido: un poco antes del borde superior de
+            // la escena, donde el contenido de las escenas estándar queda centrado
+            // y donde el aro anterior ya ha salido del encuadre.
+            focusScroll:
+              sceneRect.top + window.scrollY - REVEAL_SCENE_LEAD
+          };
+        });
+
+        updateSceneContent();
+      };
+
+      const updateSceneContent = () => {
+        if (stopped) return;
+
+        const scrollY = window.scrollY;
+
+        for (let index = 1; index < scenes.length; index += 1) {
+          const current = sceneMetrics[index];
+          if (!current) continue;
+
+          // El contenido asoma solo cuando le queda poco para quedar centrado.
+          const opacity = resolveSceneRevealOpacity({
+            focusScroll: current.focusScroll,
+            scrollY
+          });
+
+          const scene = scenes[index];
+          const state = sceneState[index];
+          const rounded = Math.round(opacity * 1000) / 1000;
+
+          if (rounded !== state.opacity) {
+            state.opacity = rounded;
+            scene.style.setProperty(CONTENT_OPACITY_PROPERTY, rounded.toFixed(3));
+          }
+
+          const visible = opacity >= POINTER_THRESHOLD;
+          if (visible !== state.visible) {
+            state.visible = visible;
+            scene.classList.toggle(CONTENT_VISIBLE_CLASS, visible);
+          }
+        }
+      };
+
+      measureScenes();
+
+      window.addEventListener('scroll', updateSceneContent, { passive: true });
+      window.addEventListener('resize', measureScenes);
+      window.addEventListener('load', measureScenes, { once: true });
+      document.fonts?.ready?.then(measureScenes);
+
+      return () => {
+        stopped = true;
+        window.removeEventListener('scroll', updateSceneContent);
+        window.removeEventListener('resize', measureScenes);
+        window.removeEventListener('load', measureScenes);
+      };
+    }
+
+    function resetScrollDrivenReveal() {
+      document.documentElement.classList.remove(SCROLL_REVEAL_CLASS);
+
+      selectAll('.scene').forEach((scene) => {
+        scene.style.removeProperty(CONTENT_OPACITY_PROPERTY);
+        scene.classList.remove(CONTENT_VISIBLE_CLASS);
+      });
+    }
     exports["initRevealOnScroll"] = initRevealOnScroll;
+  },
+  "src/features/reveal/domain/scene-reveal.js": function (module, exports, __require) {
+    // --- src/features/reveal/domain/scene-reveal.js ---
+    const { clamp } = __require("src/shared/math.js");
+
+    // Distancia (en píxeles) antes de que la escena quede asentada en el centro en
+    // la que el contenido empieza a asomar. Cuando arranca, el aro ya es enorme y
+    // está prácticamente fuera del encuadre; la opacidad sube hasta completarse
+    // justo al centrarse el contenido.
+    const REVEAL_DISTANCE = 150;
+
+    // Tolerancia de redondeo: el navegador puede dejar el scroll a menos de un
+    // píxel de la posición de reposo y aun así debe considerarse centrado.
+    const SETTLE_EPSILON = 1;
+
+    /**
+     * Opacidad (0..1) del contenido de una escena según lo que le falta para
+     * quedar asentado en el centro de la pantalla.
+     *
+     * Mientras está por debajo arranca en 0 y sube con un ease-in (cuadrático)
+     * hasta 1 justo al llegar a su posición de reposo. Una vez centrado o por
+     * encima, permanece visible. Es una función pura para poder probarla sin
+     * navegador.
+     */
+    function resolveSceneRevealOpacity({
+      focusScroll,
+      scrollY,
+      distance = REVEAL_DISTANCE
+    }) {
+      const safeFocus = Number.isFinite(focusScroll) ? focusScroll : 0;
+      const safeScrollY = Number.isFinite(scrollY) ? scrollY : 0;
+      const remaining = safeFocus - safeScrollY;
+
+      if (remaining <= SETTLE_EPSILON) return 1;
+
+      const safeDistance = Math.max(1, distance);
+      const reveal = clamp(1 - remaining / safeDistance, 0, 1);
+
+      return reveal * reveal;
+    }
+    exports["REVEAL_DISTANCE"] = REVEAL_DISTANCE;
+    exports["resolveSceneRevealOpacity"] = resolveSceneRevealOpacity;
   },
   "src/features/scroll/scroll-indicator.js": function (module, exports, __require) {
     // --- src/features/scroll/scroll-indicator.js ---
